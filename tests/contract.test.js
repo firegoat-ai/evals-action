@@ -112,16 +112,23 @@ test("RunResponse declares fields the action reads from POST /run", () => {
   for (const path of ["runId", "statusUrl", "runUrl"]) {
     assert.ok(resolvePath(RunResponse, path), `RunResponse missing ${path}`)
   }
+  // `runs` lists every run a `count` request queued (firegoat-ai/evals#2263);
+  // the `runs` input reads runId + statusUrl + runUrl from each entry.
+  const runs = deref(resolvePath(RunResponse, "runs"))
+  assert.ok(runs && runs.items, "RunResponse missing runs[]")
+  for (const path of ["runId", "statusUrl", "runUrl"]) {
+    assert.ok(deref(runs.items).properties?.[path], `RunResponse.runs[] missing ${path}`)
+  }
 })
 
-test("RunRequest declares the wire fields the action sends (urlMap + templateArgs)", () => {
+test("RunRequest declares the wire fields the action sends (urlMap + templateArgs + count)", () => {
   // Pins the wire-name the action uses for the template-vars input. If the
   // server ever renames `templateArgs` (or drops it), this test fails RED at
   // build time instead of producing silent `400 Missing template vars` in CI.
   // See team2027/evals-action#6 for the original drift incident.
   const RunRequest = spec.components?.schemas?.RunRequest
   assert.ok(RunRequest, "spec is missing components.schemas.RunRequest")
-  for (const path of ["urlMap", "templateArgs"]) {
+  for (const path of ["urlMap", "templateArgs", "count"]) {
     assert.ok(resolvePath(RunRequest, path), `RunRequest missing ${path}`)
   }
 })
@@ -213,7 +220,7 @@ test("fetchBaseline pages past non-succeeded runs to find a prior succeeded run 
     return new Response(JSON.stringify(pages[offset / pageSize] || []), { status: 200, headers: { "content-type": "application/json" } })
   }
   try {
-    const baseline = await fetchBaseline("https://x.dev/evals", "k", "p-1", "current", { warning() {} })
+    const baseline = await fetchBaseline("https://x.dev/evals", "k", "p-1", ["current"], { warning() {} })
     assert.deepEqual(baseline, { runId: "prior", metrics: { errors: 2 } })
     assert.equal(urls.length, 2, "must stop paging once a baseline is found")
     urls.forEach((u, page) => {

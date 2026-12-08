@@ -24,6 +24,10 @@ inputs:
   deployment-url:
     description: Preview deployment URL. Required when url-map has more than one entry (validated at runtime).
     required: false
+  runs:
+    description: 'How many runs of the prompt to queue, an integer from 1 to 10. The action waits for all of them (within wait-timeout-minutes) and lists every one in the runs-json output. The other outputs, the PR comment and the commit status describe the first run.'
+    required: false
+    default: "1"
   wait-timeout-minutes:
     description: How long to poll for completion before returning (action exits 0 on timeout)
     required: false
@@ -68,6 +72,8 @@ outputs:
     description: "report.outcome when the run produced a report ('succeeded', 'goal_not_met', 'no_creds', 'excluded', 'scoring_failed'), empty string otherwise. For completed runs, only 'succeeded' sets the commit status to success (superseded runs and the default timeout path also report success, independent of outcome)."
   report-json:
     description: Full report object as stringified JSON (slug, url, outcome, nullNotice, metrics, keyFinding, summary, ...). Empty string if no report. Forward-compatible — picks up any new fields the API adds without an action release.
+  runs-json:
+    description: 'JSON array with one entry per queued run, in order: { runId, statusUrl, runUrl, status, outcome, failureReason, report }. status is completed | failed | superseded | running (the last on timeout); outcome, failureReason and report are null when absent. report is the same object as report-json (report.reward.checklist holds the per-check pass/fail map).'
   baseline-json:
     description: Baseline object as stringified JSON ({ runId, metrics }). Empty string if no baseline. Sourced from the most recent prior published, succeeded run for the same prompt.
 
@@ -83,6 +89,7 @@ runs:
         EVALS_URL_MAP: ${{ inputs.url-map }}
         EVALS_TEMPLATE_VARS: ${{ inputs.template-vars }}
         EVALS_DEPLOYMENT_URL: ${{ inputs.deployment-url }}
+        EVALS_RUNS: ${{ inputs.runs }}
         EVALS_WAIT_TIMEOUT_MINUTES: ${{ inputs.wait-timeout-minutes }}
         EVALS_POLL_INTERVAL_SECONDS: ${{ inputs.poll-interval-seconds }}
         EVALS_TIMEOUT_FAILS: ${{ inputs.timeout-fails }}
