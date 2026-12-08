@@ -226,6 +226,66 @@ omit it for evals that don't target a web preview.
       { "cliInstall": "npm i -g https://pkg.pr.new/org/repo/@scope/cli@${{ github.sha }}" }
 ```
 
+#### N runs each: compare a PR against main
+
+One run of an agent is noisy. Set `runs` (1–10) to queue several runs of the
+same request; the action waits for all of them and lists each one in the
+`runs-json` output. The action does no comparison itself: to compare the PR
+with main, call it twice, once with the PR's values and once with main's, and
+compare the two `runs-json` arrays in your own step.
+
+Both calls use the same prompt, so they would write the same sticky comment
+and commit status. Set `skip-comment` and `skip-status` on both and report
+the comparison yourself.
+
+```yaml
+- id: pr
+  uses: firegoat-ai/evals-action@main
+  with:
+    api-key: ${{ secrets.EVALS_API_KEY }}
+    prompt-id: 12345678-1234-1234-1234-1234567890ab
+    template-vars: |
+      { "cliInstall": "npm i -g https://pkg.pr.new/org/repo/@scope/cli@${{ github.event.pull_request.head.sha }}" }
+    runs: 5
+    skip-comment: true
+    skip-status: true
+
+- id: main
+  uses: firegoat-ai/evals-action@main
+  with:
+    api-key: ${{ secrets.EVALS_API_KEY }}
+    prompt-id: 12345678-1234-1234-1234-1234567890ab
+    template-vars: |
+      { "cliInstall": "npm i -g @scope/cli@latest" }
+    runs: 5
+    skip-comment: true
+    skip-status: true
+
+- uses: actions/github-script@v9
+  env:
+    PR_RUNS: ${{ steps.pr.outputs.runs-json }}
+    MAIN_RUNS: ${{ steps.main.outputs.runs-json }}
+  with:
+    script: |
+      const summarize = (runs) => {
+        const finished = runs.filter((r) => r.status === 'completed')
+        const succeeded = finished.filter((r) => r.outcome === 'succeeded')
+        return `${succeeded.length}/${finished.length} succeeded (${runs.length} queued)`
+      }
+      const pr = JSON.parse(process.env.PR_RUNS)
+      const main = JSON.parse(process.env.MAIN_RUNS)
+      await github.rest.issues.createComment({
+        ...context.repo,
+        issue_number: context.payload.pull_request.number,
+        body: `PR: ${summarize(pr)}\nmain: ${summarize(main)}`,
+      })
+```
+
+Each `runs-json` entry also carries the full `report`, so per-check results
+(`report.reward.checklist`) and metrics (`report.metrics`) can be compared too.
+Every run counts against your plan's run quota; a trial without room for all
+`runs` queues none.
+
 ## Workflow setup
 
 ### Required permissions
@@ -286,6 +346,7 @@ simply nothing to supersede.
 | `url-map` | conditional | `{}` | JSON object mapping production hostnames to preview URLs. Values must be full `http(s)` URLs (not bare hostnames). Optional when `template-vars` carries the prompt's variables (e.g. CLI / non-URL evals). |
 | `template-vars` | conditional | — | JSON object of values for the prompt's declared template variables (sent to the API as `templateArgs`). Required when the prompt declares non-empty `templateVars`; the server rejects the run otherwise with `400 Missing template vars`. |
 | `deployment-url` | no | first `url-map` value | Required when `url-map` has more than one entry |
+| `runs` | no | `1` | How many runs of the prompt to queue, an integer from 1 to 10. The action waits for all of them and lists each in `runs-json`. The other outputs, the PR comment and the commit status describe the first run. |
 | `wait-timeout-minutes` | no | `20` | Poll for at most this many minutes before exiting |
 | `poll-interval-seconds` | no | `20` | Seconds between status polls (used as base for backoff) |
 | `timeout-fails` | no | `false` | When `true`, a polling timeout marks the commit status as `failure` (blocks merge). Default `false` marks it `success` so checks don't get stuck pending. |
@@ -306,6 +367,7 @@ simply nothing to supersede.
 | `failure-reason` | Server-provided failure reason if the run failed, empty string otherwise |
 | `outcome` | `report.outcome` when the run produced a report (`succeeded`, `goal_not_met`, `no_creds`, `excluded`, `scoring_failed`), empty string otherwise. Gate CI on `outcome == 'succeeded'`. |
 | `report-json` | Full report object as stringified JSON (`{slug, url, outcome, nullNotice, metrics, keyFinding, summary, …}`). Forward-compatible — picks up new API fields without an action release. Empty string when no report. |
+| `runs-json` | JSON array, one entry per queued run in order: `{runId, statusUrl, runUrl, status, outcome, failureReason, report}`. `status` is `completed`, `failed`, `superseded`, or `running` (on timeout); `outcome`, `failureReason` and `report` are `null` when absent. `report` is the same object as `report-json`. One entry when `runs` is 1. |
 | `baseline-json` | Baseline object as stringified JSON (`{runId, metrics}`) from the most recent prior succeeded run. Empty string when no baseline. |
 
 ### Rendering your own comment
@@ -361,6 +423,18 @@ Set `skip-comment` and/or `skip-status` to `true` and consume the outputs from a
 - On timeout → by default, commit status becomes `success` with a "still
   running" description so the check doesn't stay stuck pending; set
   `timeout-fails: true` to use `failure` instead. Action exits 0 either way.
+- **`runs` > 1.** The request sends `count: <runs>` (`count: 1` by default)
+  and the action reads every run from the response's `runs` list. It polls
+  every run until all of them end or `wait-timeout-minutes` expires. The PR
+  comment, the commit status and every output except `runs-json` describe the
+  first run. The action fails the build when any run ends `failed`, the same
+  rule as for one run; a run that only did not succeed (`goal_not_met`, …)
+  or is still running at the timeout does not fail it. Read `runs-json` to
+  gate on outcomes.
+- **The start request is never retried.** After a `5xx` or network error the
+  server may already have queued the run(s), and a retry would queue them
+  again on your quota. The action fails and says the eval may have been
+  queued; check the dashboard before re-running.
 - **Polling resilience.** Auth/lookup errors (`401`/`403`/`404`) bail
   immediately. `5xx` and network errors get exponential backoff with jitter
   capped at 60s, honoring `Retry-After` if the server sends it.

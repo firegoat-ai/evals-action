@@ -69,25 +69,6 @@ async function postJson(url, apiKey, body) {
   return parsed
 }
 
-// Retry POSTs on transient 5xx / network errors. 4xx fails immediately so a
-// bad config (e.g. wrong promptId) doesn't sit retrying.
-async function postJsonWithRetry(url, apiKey, body, { attempts = 3, baseDelayMs = 1000, core } = {}) {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await postJson(url, apiKey, body)
-    } catch (e) {
-      const transient = e instanceof HttpStatusError ? e.status >= 500 : true
-      if (!transient || i === attempts - 1) throw e
-      const retryAfter = Number(e.retryAfter)
-      const delay = Number.isFinite(retryAfter) && retryAfter > 0
-        ? retryAfter * 1000
-        : baseDelayMs * 2 ** i
-      core?.warning(`attempt ${i + 1}/${attempts} failed, retrying in ${Math.round(delay)}ms: ${e.message}`)
-      await sleep(delay)
-    }
-  }
-}
-
 async function getJson(url, apiKey) {
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${apiKey}` },
@@ -495,10 +476,11 @@ function extractPrFromContext(context) {
 // Baseline is computed client-side from the runs-list endpoint instead of
 // being returned on the run response. We page newest-first through published
 // runs for the same prompt until we hit a prior succeeded run with metrics;
-// the current run is filtered out by id because it may already be listed.
+// this action's own runs are filtered out by id because they may already be listed.
 const BASELINE_PAGE_SIZE = 20
 const BASELINE_MAX_PAGES = 5
-async function fetchBaseline(apiBase, apiKey, promptId, currentRunId, core) {
+async function fetchBaseline(apiBase, apiKey, promptId, currentRunIds, core) {
+  const excluded = new Set(currentRunIds)
   try {
     for (let page = 0; page < BASELINE_MAX_PAGES; page++) {
       const url =
@@ -507,7 +489,7 @@ async function fetchBaseline(apiBase, apiKey, promptId, currentRunId, core) {
       const list = await getJson(url, apiKey)
       if (!Array.isArray(list)) return null
       const prior = list.find(
-        (r) => r && r.runId !== currentRunId && isSucceeded(r.report) && r.report.metrics,
+        (r) => r && !excluded.has(r.runId) && isSucceeded(r.report) && r.report.metrics,
       )
       if (prior) return { runId: prior.runId, metrics: prior.report.metrics }
       if (list.length < BASELINE_PAGE_SIZE) return null
@@ -568,6 +550,7 @@ async function run({ core, github, context }) {
   const timeoutFails = String(process.env.EVALS_TIMEOUT_FAILS || "false").toLowerCase() === "true"
   const skipComment = String(process.env.EVALS_SKIP_COMMENT || "false").toLowerCase() === "true"
   const skipStatus = String(process.env.EVALS_SKIP_STATUS || "false").toLowerCase() === "true"
+  const runsRaw = String(process.env.EVALS_RUNS || "1").trim()
 
   core.info(`Firegoat eval action: API base=${apiBase}`)
 
@@ -587,6 +570,12 @@ async function run({ core, github, context }) {
     core.setFailed(`poll-interval-seconds must be a positive number (got '${process.env.EVALS_POLL_INTERVAL_SECONDS}')`)
     return
   }
+
+  if (!/^\d+$/.test(runsRaw) || Number(runsRaw) < 1 || Number(runsRaw) > 10) {
+    core.setFailed(`runs must be an integer from 1 to 10 (got '${process.env.EVALS_RUNS}')`)
+    return
+  }
+  const runCount = Number(runsRaw)
 
   let urlMap
   try {
@@ -678,10 +667,21 @@ async function run({ core, github, context }) {
     // hence `templateArgs` here. Drift on this name lands as `400 Missing
     // template vars` from the server (it strips unknown keys via zod, then the
     // missing-vars check fires) — so the contract test pins the wire name.
-    const startBody = hasTemplateVars ? { urlMap, templateArgs: templateVars } : { urlMap }
-    started = await postJsonWithRetry(startUrl, apiKey, startBody, { core })
+    const startBody = {
+      urlMap,
+      ...(hasTemplateVars && { templateArgs: templateVars }),
+      count: runCount,
+    }
+    // Never retried: after a 5xx or network error the server may already have
+    // queued the runs, and a retry would queue them again on the quota.
+    started = await postJson(startUrl, apiKey, startBody)
   } catch (e) {
-    core.setFailed(`failed to start eval: ${e.message}`)
+    const maybeQueued = !(e instanceof HttpStatusError && e.status < 500)
+    core.setFailed(
+      maybeQueued
+        ? `failed to start eval: ${e.message}. Not retried: the eval may have been queued; check the dashboard before re-running.`
+        : `failed to start eval: ${e.message}`,
+    )
     return
   }
 
@@ -700,16 +700,22 @@ async function run({ core, github, context }) {
     core.setFailed(`start response missing runUrl: ${JSON.stringify(started)}`)
     return
   }
-  core.info(`starting eval at ${runUrl}`)
+  // Every queued run, in order; the first is the top-level runId.
+  const batch = started.runs
+  if (!Array.isArray(batch) || batch.length !== runCount || batch.some((r) => !r || !r.runId || !r.runUrl)) {
+    core.setFailed(`start response must list ${runCount} runs with runId and runUrl: ${JSON.stringify(started)}`)
+    return
+  }
+  for (const r of batch) core.info(`starting eval at ${r.runUrl}`)
   core.setOutput("run-id", runId)
   core.setOutput("status-url", statusUrl)
 
-  const runApiUrl = `${apiBase}/api/v1/runs/${encodeURIComponent(runId)}`
+  const runApiUrl = (id) => `${apiBase}/api/v1/runs/${encodeURIComponent(id)}`
   const marker = STICKY_MARKER(promptId)
   let promptTitle
 
   try {
-    const initial = await getJson(runApiUrl, apiKey)
+    const initial = await getJson(runApiUrl(runId), apiKey)
     promptTitle = initial.prompt && initial.prompt.title
   } catch (e) {
     if (e instanceof HttpStatusError && [401, 403, 404].includes(e.status)) {
@@ -742,67 +748,84 @@ async function run({ core, github, context }) {
   }
 
   const deadline = Date.now() + waitTimeoutMin * 60 * 1000
-  let last = null
+  const latest = new Map()
+  const isTerminal = (status) => status === "completed" || status === "failed" || status === "superseded"
   let backoffSec = pollIntervalS
   const MAX_BACKOFF_SEC = 60
 
-  while (Date.now() < deadline) {
+  pollLoop: while (Date.now() < deadline) {
     // Cap sleep at remaining-time so we don't burn past the deadline on a
     // single long backoff (especially after a Retry-After bump).
     const remainingMs = deadline - Date.now()
     const sleepMs = Math.min(jitter(backoffSec * 1000), Math.max(0, remainingMs))
     await sleep(sleepMs)
     if (Date.now() >= deadline) break
-    let current
-    try {
-      current = await getJson(runApiUrl, apiKey)
-      backoffSec = pollIntervalS // reset on success
-    } catch (e) {
-      if (e instanceof HttpStatusError) {
-        if ([401, 403, 404].includes(e.status)) {
-          core.setFailed(`fatal error during polling: ${e.message}`)
-          return
-        }
-        if (e.retryAfter) {
-          const retryAfterSec = Number(e.retryAfter)
-          if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-            backoffSec = Math.min(MAX_BACKOFF_SEC, Math.max(pollIntervalS, retryAfterSec))
-            core.warning(`poll failed (${e.status}), honoring Retry-After=${retryAfterSec}s: ${e.message}`)
-            continue
+    for (const { runId: id } of batch) {
+      if (isTerminal(latest.get(id)?.status)) continue
+      let current
+      try {
+        current = await getJson(runApiUrl(id), apiKey)
+        backoffSec = pollIntervalS // reset on success
+      } catch (e) {
+        if (e instanceof HttpStatusError) {
+          if ([401, 403, 404].includes(e.status)) {
+            core.setFailed(`fatal error during polling: ${e.message}`)
+            return
+          }
+          if (e.retryAfter) {
+            const retryAfterSec = Number(e.retryAfter)
+            if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+              backoffSec = Math.min(MAX_BACKOFF_SEC, Math.max(pollIntervalS, retryAfterSec))
+              core.warning(`poll failed (${e.status}), honoring Retry-After=${retryAfterSec}s: ${e.message}`)
+              continue pollLoop
+            }
           }
         }
+        backoffSec = Math.min(MAX_BACKOFF_SEC, backoffSec * 2)
+        core.warning(`poll failed, backing off to ${backoffSec}s: ${e.message}`)
+        continue pollLoop
       }
-      backoffSec = Math.min(MAX_BACKOFF_SEC, backoffSec * 2)
-      core.warning(`poll failed, backing off to ${backoffSec}s: ${e.message}`)
-      continue
-    }
-    last = current
-    promptTitle = (current.prompt && current.prompt.title) || promptTitle
-    const status = current.status
-    if (status === "completed" || status === "failed" || status === "superseded") {
+      latest.set(id, current)
+      promptTitle = (current.prompt && current.prompt.title) || promptTitle
       // Race window: the queue writes eval_runs.status='completed' before it
       // back-fills reportSlug from the upload pipeline. If we caught the run
       // mid-handoff, do a few short grace polls so we can render the report
       // link instead of the API-only status page. Tracked in team2027/evals#136.
-      if (status === "completed" && !current.report && !current.failureReason) {
+      if (current.status === "completed" && !current.report && !current.failureReason) {
         const GRACE_POLLS = 3
         const GRACE_INTERVAL_MS = 5000
-        core.info("status=completed but report not yet linked — grace-polling for back-fill...")
+        core.info(`run ${id}: status=completed but report not yet linked — grace-polling for back-fill...`)
         for (let i = 0; i < GRACE_POLLS; i++) {
           await sleep(GRACE_INTERVAL_MS)
           try {
-            const retry = await getJson(runApiUrl, apiKey)
-            last = retry
+            const retry = await getJson(runApiUrl(id), apiKey)
+            latest.set(id, retry)
             if (retry.report || retry.failureReason) break
           } catch (e) {
             core.warning(`grace-period poll failed (ignoring): ${e.message}`)
           }
         }
       }
-      break
     }
+    if (batch.every(({ runId: id }) => isTerminal(latest.get(id)?.status))) break
   }
 
+  const runsJson = batch.map(({ runId: id, statusUrl: sUrl, runUrl: rUrl }) => {
+    const polled = latest.get(id)
+    return {
+      runId: id,
+      statusUrl: sUrl,
+      runUrl: rUrl,
+      status: isTerminal(polled?.status) ? polled.status : "running",
+      outcome: (polled && polled.report && polled.report.outcome) || null,
+      failureReason: (polled && polled.failureReason) || null,
+      report: (polled && polled.report) || null,
+    }
+  })
+  core.setOutput("runs-json", JSON.stringify(runsJson))
+  const failedRuns = runsJson.filter((r) => r.status === "failed")
+
+  const last = latest.get(runId) || null
   const finalStatus = (last && last.status) || "pending"
   const report = (last && last.report) || null
   const failureReason = (last && last.failureReason) || null
@@ -813,7 +836,7 @@ async function run({ core, github, context }) {
   // Skip the extra round-trip on failed/superseded/timeout/DNF paths.
   const baseline =
     finalStatus === "completed" && isSucceeded(report)
-      ? await fetchBaseline(apiBase, apiKey, promptId, runId, core)
+      ? await fetchBaseline(apiBase, apiKey, promptId, batch.map((r) => r.runId), core)
       : null
 
   // Emit outputs unconditionally so consumers can render their own comment/status
@@ -840,8 +863,10 @@ async function run({ core, github, context }) {
         core.warning(`failed to set final commit status: ${e.message}`)
       }
     }
-    if (finalStatus === "failed") {
-      core.setFailed(`eval failed: ${failureReason || "unknown failure"}`)
+    if (failedRuns.length > 0) {
+      core.setFailed(
+        `${failedRuns.length} of ${runCount} eval runs failed: ${failedRuns.map((r) => `${r.runId}: ${r.failureReason || "unknown failure"}`).join("; ")}`,
+      )
     }
     return
   }
@@ -866,6 +891,11 @@ async function run({ core, github, context }) {
     } catch (e) {
       core.warning(`failed to set timeout commit status: ${e.message}`)
     }
+  }
+  if (failedRuns.length > 0) {
+    core.setFailed(
+      `${failedRuns.length} of ${runCount} eval runs failed: ${failedRuns.map((r) => `${r.runId}: ${r.failureReason || "unknown failure"}`).join("; ")}`,
+    )
   }
   core.info(
     `timeout reached after ${waitTimeoutMin} min — commit status would be '${timeoutState}' (timeout-fails=${timeoutFails})${skipStatus ? " [skipped]" : ""}`,

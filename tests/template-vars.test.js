@@ -104,7 +104,7 @@ test("POST /run body sends template values under the server's wire name `templat
     EVALS_POLL_INTERVAL_SECONDS: "1",
   })
   const { captured, restore } = installFetch([
-    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" } },
+    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1", runs: [{ runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" }] } },
     { match: "/runs/r-1", body: { runId: "r-1", status: "completed", prompt: { title: "T" }, report: { outcome: "succeeded" } } },
     { match: "/runs?promptId=", body: [] },
   ])
@@ -138,7 +138,7 @@ test("POST /run body omits templateArgs when input is an empty object (validator
     EVALS_POLL_INTERVAL_SECONDS: "1",
   })
   const { captured, restore } = installFetch([
-    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" } },
+    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1", runs: [{ runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" }] } },
     { match: "/runs/r-1", body: { runId: "r-1", status: "completed", prompt: { title: "T" }, report: { outcome: "succeeded" } } },
     { match: "/runs?promptId=", body: [] },
   ])
@@ -150,7 +150,7 @@ test("POST /run body omits templateArgs when input is an empty object (validator
 
   const post = captured.find((c) => c.init && c.init.method === "POST")
   const body = JSON.parse(post.init.body)
-  assert.deepEqual(body, { urlMap: { "acme.com": "https://preview.fly.dev" } })
+  assert.deepEqual(body, { urlMap: { "acme.com": "https://preview.fly.dev" }, count: 1 })
   assert.equal("templateArgs" in body, false, "empty {} must not leak into the request body")
   assert.equal("templateVars" in body, false)
 })
@@ -165,7 +165,7 @@ test("POST /run body omits templateArgs when input is empty (back-compat)", asyn
     EVALS_POLL_INTERVAL_SECONDS: "1",
   })
   const { captured, restore } = installFetch([
-    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" } },
+    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1", runs: [{ runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" }] } },
     { match: "/runs/r-1", body: { runId: "r-1", status: "completed", prompt: { title: "T" }, report: { outcome: "succeeded" } } },
     { match: "/runs?promptId=", body: [] },
   ])
@@ -177,7 +177,7 @@ test("POST /run body omits templateArgs when input is empty (back-compat)", asyn
 
   const post = captured.find((c) => c.init && c.init.method === "POST")
   const body = JSON.parse(post.init.body)
-  assert.deepEqual(body, { urlMap: { "acme.com": "https://preview.fly.dev" } })
+  assert.deepEqual(body, { urlMap: { "acme.com": "https://preview.fly.dev" }, count: 1 })
   assert.equal("templateArgs" in body, false)
 })
 
@@ -192,7 +192,7 @@ test("template-vars accepts empty url-map (CLI / non-URL evals)", async (t) => {
     EVALS_POLL_INTERVAL_SECONDS: "1",
   })
   const { captured, restore } = installFetch([
-    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" } },
+    { match: "/prompts/p-1/run", body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1", runs: [{ runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" }] } },
     { match: "/runs/r-1", body: { runId: "r-1", status: "completed", prompt: { title: "T" }, report: { outcome: "succeeded" } } },
     { match: "/runs?promptId=", body: [] },
   ])

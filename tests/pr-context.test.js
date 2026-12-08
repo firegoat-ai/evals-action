@@ -91,7 +91,7 @@ const COMPLETED_RUN = {
 }
 const START_OK = {
   match: "/prompts/p-1/run",
-  body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" },
+  body: { runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1", runs: [{ runId: "r-1", statusUrl: "https://x/api/v1/runs/r-1", runUrl: "https://x/acme/runs/r-1" }] },
 }
 const NO_BASELINE = { match: "/runs?promptId=", body: [] }
 
