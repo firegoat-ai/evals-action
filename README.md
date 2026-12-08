@@ -240,7 +240,7 @@ the comparison yourself.
 
 ```yaml
 - id: pr
-  uses: firegoat-ai/evals-action@main
+  uses: firegoat-ai/evals-action@v0.10.0
   with:
     api-key: ${{ secrets.EVALS_API_KEY }}
     prompt-id: 12345678-1234-1234-1234-1234567890ab
@@ -251,7 +251,7 @@ the comparison yourself.
     skip-status: true
 
 - id: main
-  uses: firegoat-ai/evals-action@main
+  uses: firegoat-ai/evals-action@v0.10.0
   with:
     api-key: ${{ secrets.EVALS_API_KEY }}
     prompt-id: 12345678-1234-1234-1234-1234567890ab
