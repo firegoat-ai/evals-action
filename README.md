@@ -430,7 +430,9 @@ Set `skip-comment` and/or `skip-status` to `true` and consume the outputs from a
   first run. The action fails the build when any run ends `failed`, the same
   rule as for one run; a run that only did not succeed (`goal_not_met`, …)
   or is still running at the timeout does not fail it. Read `runs-json` to
-  gate on outcomes.
+  gate on outcomes. The start request is not retried when `runs` > 1 (a
+  retry after a 5xx could queue the batch twice): on a 5xx or network error
+  the action fails and says runs may have been queued.
 - **Polling resilience.** Auth/lookup errors (`401`/`403`/`404`) bail
   immediately. `5xx` and network errors get exponential backoff with jitter
   capped at 60s, honoring `Retry-After` if the server sends it.

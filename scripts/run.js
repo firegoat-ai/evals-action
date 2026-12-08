@@ -701,9 +701,16 @@ async function run({ core, github, context }) {
       ...(hasTemplateVars && { templateArgs: templateVars }),
       ...(runCount > 1 && { count: runCount }),
     }
-    started = await postJsonWithRetry(startUrl, apiKey, startBody, { core })
+    // A retried batch POST after a 5xx/network error can queue up to 10 more
+    // runs against the quota, so runs > 1 gets a single attempt.
+    started = await postJsonWithRetry(startUrl, apiKey, startBody, { core, attempts: runCount > 1 ? 1 : 3 })
   } catch (e) {
-    core.setFailed(`failed to start eval: ${e.message}`)
+    const unsure = runCount > 1 && !(e instanceof HttpStatusError && e.status < 500)
+    core.setFailed(
+      unsure
+        ? `failed to start eval: ${e.message}. Not retried because runs=${runCount}: up to ${runCount} runs may have been queued, check the dashboard before re-running.`
+        : `failed to start eval: ${e.message}`,
+    )
     return
   }
 

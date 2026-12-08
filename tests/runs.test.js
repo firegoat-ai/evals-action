@@ -199,6 +199,37 @@ test("runs 3 against a server that queued one run fails loudly", async (t) => {
   assert.match(core.calls.failed[0], /start response must list 3 runs/)
 })
 
+test("runs 3: a 5xx on the start POST is not retried and says runs may have been queued", async (t) => {
+  setEnv({ EVALS_RUNS: "3" })
+  const { captured, restore } = installFetch([
+    { match: "/prompts/p-1/run", ok: false, status: 502, body: { error: "bad gateway" } },
+  ])
+  t.after(restore)
+
+  const core = makeCore()
+  await freshRun()({ core, github: makeGithub(), context: makeContext() })
+
+  assert.equal(captured.filter((c) => c.init && c.init.method === "POST").length, 1, "must not retry a batch POST")
+  assert.equal(core.calls.failed.length, 1)
+  assert.match(core.calls.failed[0], /up to 3 runs may have been queued, check the dashboard/)
+})
+
+test("runs 1: a 5xx on the start POST is still retried", async (t) => {
+  setEnv({})
+  let posts = 0
+  const { restore } = installFetch([
+    { match: "/prompts/p-1/run", ok: false, status: 503, body: () => { posts++; return { error: "unavailable" } } },
+  ])
+  t.after(restore)
+
+  const core = makeCore()
+  await freshRun()({ core, github: makeGithub(), context: makeContext() })
+
+  assert.equal(posts, 3, "single-run POST keeps its 3 attempts")
+  assert.equal(core.calls.failed.length, 1)
+  assert.doesNotMatch(core.calls.failed[0], /may have been queued/)
+})
+
 test("runs rejects 0, 11 and non-integers before any request", async (t) => {
   const { captured, restore } = installFetch([])
   t.after(restore)
