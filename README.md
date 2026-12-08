@@ -423,16 +423,18 @@ Set `skip-comment` and/or `skip-status` to `true` and consume the outputs from a
 - On timeout → by default, commit status becomes `success` with a "still
   running" description so the check doesn't stay stuck pending; set
   `timeout-fails: true` to use `failure` instead. Action exits 0 either way.
-- **`runs` > 1.** The request sends `count: <runs>` (with `runs: 1` the body
-  has no `count`, the same as before the input existed). The action polls
+- **`runs` > 1.** The request sends `count: <runs>` (`count: 1` by default)
+  and the action reads every run from the response's `runs` list. It polls
   every run until all of them end or `wait-timeout-minutes` expires. The PR
   comment, the commit status and every output except `runs-json` describe the
   first run. The action fails the build when any run ends `failed`, the same
   rule as for one run; a run that only did not succeed (`goal_not_met`, …)
   or is still running at the timeout does not fail it. Read `runs-json` to
-  gate on outcomes. The start request is not retried when `runs` > 1 (a
-  retry after a 5xx could queue the batch twice): on a 5xx or network error
-  the action fails and says runs may have been queued.
+  gate on outcomes.
+- **The start request is never retried.** After a `5xx` or network error the
+  server may already have queued the run(s), and a retry would queue them
+  again on your quota. The action fails and says the eval may have been
+  queued; check the dashboard before re-running.
 - **Polling resilience.** Auth/lookup errors (`401`/`403`/`404`) bail
   immediately. `5xx` and network errors get exponential backoff with jitter
   capped at 60s, honoring `Retry-After` if the server sends it.

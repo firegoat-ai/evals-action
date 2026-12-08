@@ -69,25 +69,6 @@ async function postJson(url, apiKey, body) {
   return parsed
 }
 
-// Retry POSTs on transient 5xx / network errors. 4xx fails immediately so a
-// bad config (e.g. wrong promptId) doesn't sit retrying.
-async function postJsonWithRetry(url, apiKey, body, { attempts = 3, baseDelayMs = 1000, core } = {}) {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await postJson(url, apiKey, body)
-    } catch (e) {
-      const transient = e instanceof HttpStatusError ? e.status >= 500 : true
-      if (!transient || i === attempts - 1) throw e
-      const retryAfter = Number(e.retryAfter)
-      const delay = Number.isFinite(retryAfter) && retryAfter > 0
-        ? retryAfter * 1000
-        : baseDelayMs * 2 ** i
-      core?.warning(`attempt ${i + 1}/${attempts} failed, retrying in ${Math.round(delay)}ms: ${e.message}`)
-      await sleep(delay)
-    }
-  }
-}
-
 async function getJson(url, apiKey) {
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${apiKey}` },
@@ -555,14 +536,6 @@ async function lookupPrByNumber(github, owner, repo, number) {
   }
 }
 
-// Single run keeps the message it always had; with runs > 1 the message names
-// how many of the batch failed and each one's reason.
-function failedRunsMessage(failedRuns, runCount) {
-  if (runCount === 1) return `eval failed: ${failedRuns[0].failureReason || "unknown failure"}`
-  const reasons = failedRuns.map((r) => `${r.runId}: ${r.failureReason || "unknown failure"}`).join("; ")
-  return `${failedRuns.length} of ${runCount} eval runs failed: ${reasons}`
-}
-
 async function run({ core, github, context }) {
   const apiKey = process.env.EVALS_API_KEY
   const apiBase = (process.env.EVALS_API_BASE_URL || "https://firegoat.ai/evals").replace(/\/$/, "")
@@ -694,21 +667,19 @@ async function run({ core, github, context }) {
     // hence `templateArgs` here. Drift on this name lands as `400 Missing
     // template vars` from the server (it strips unknown keys via zod, then the
     // missing-vars check fires) — so the contract test pins the wire name.
-    // count is sent only when runs > 1 so a single-run request body stays
-    // exactly what it was before the input existed (server default is 1).
     const startBody = {
       urlMap,
       ...(hasTemplateVars && { templateArgs: templateVars }),
-      ...(runCount > 1 && { count: runCount }),
+      count: runCount,
     }
-    // A retried batch POST after a 5xx/network error can queue up to 10 more
-    // runs against the quota, so runs > 1 gets a single attempt.
-    started = await postJsonWithRetry(startUrl, apiKey, startBody, { core, attempts: runCount > 1 ? 1 : 3 })
+    // Never retried: after a 5xx or network error the server may already have
+    // queued the runs, and a retry would queue them again on the quota.
+    started = await postJson(startUrl, apiKey, startBody)
   } catch (e) {
-    const unsure = runCount > 1 && !(e instanceof HttpStatusError && e.status < 500)
+    const maybeQueued = !(e instanceof HttpStatusError && e.status < 500)
     core.setFailed(
-      unsure
-        ? `failed to start eval: ${e.message}. Not retried because runs=${runCount}: up to ${runCount} runs may have been queued, check the dashboard before re-running.`
+      maybeQueued
+        ? `failed to start eval: ${e.message}. Not retried: the eval may have been queued; check the dashboard before re-running.`
         : `failed to start eval: ${e.message}`,
     )
     return
@@ -729,10 +700,8 @@ async function run({ core, github, context }) {
     core.setFailed(`start response missing runUrl: ${JSON.stringify(started)}`)
     return
   }
-  // With count > 1 the server lists every queued run in `runs` (first =
-  // the top-level runId). A server without count support strips the field and
-  // queues one run, so a short or missing list fails loudly here.
-  const batch = runCount > 1 ? started.runs : [{ runId, statusUrl, runUrl }]
+  // Every queued run, in order; the first is the top-level runId.
+  const batch = started.runs
   if (!Array.isArray(batch) || batch.length !== runCount || batch.some((r) => !r || !r.runId || !r.runUrl)) {
     core.setFailed(`start response must list ${runCount} runs with runId and runUrl: ${JSON.stringify(started)}`)
     return
@@ -843,12 +812,11 @@ async function run({ core, github, context }) {
 
   const runsJson = batch.map(({ runId: id, statusUrl: sUrl, runUrl: rUrl }) => {
     const polled = latest.get(id)
-    const status = (polled && polled.status) || "pending"
     return {
       runId: id,
       statusUrl: sUrl,
       runUrl: rUrl,
-      status: status === "pending" ? "running" : status,
+      status: isTerminal(polled?.status) ? polled.status : "running",
       outcome: (polled && polled.report && polled.report.outcome) || null,
       failureReason: (polled && polled.failureReason) || null,
       report: (polled && polled.report) || null,
@@ -896,7 +864,9 @@ async function run({ core, github, context }) {
       }
     }
     if (failedRuns.length > 0) {
-      core.setFailed(failedRunsMessage(failedRuns, runCount))
+      core.setFailed(
+        `${failedRuns.length} of ${runCount} eval runs failed: ${failedRuns.map((r) => `${r.runId}: ${r.failureReason || "unknown failure"}`).join("; ")}`,
+      )
     }
     return
   }
@@ -923,7 +893,9 @@ async function run({ core, github, context }) {
     }
   }
   if (failedRuns.length > 0) {
-    core.setFailed(failedRunsMessage(failedRuns, runCount))
+    core.setFailed(
+      `${failedRuns.length} of ${runCount} eval runs failed: ${failedRuns.map((r) => `${r.runId}: ${r.failureReason || "unknown failure"}`).join("; ")}`,
+    )
   }
   core.info(
     `timeout reached after ${waitTimeoutMin} min — commit status would be '${timeoutState}' (timeout-fails=${timeoutFails})${skipStatus ? " [skipped]" : ""}`,

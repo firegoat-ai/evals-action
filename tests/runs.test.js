@@ -96,7 +96,7 @@ function setEnv(env) {
 const urls = (id) => ({ runId: id, statusUrl: `https://x/api/v1/runs/${id}`, runUrl: `https://x/acme/runs/${id}` })
 const done = (id, outcome) => ({ runId: id, status: "completed", prompt: { title: "T" }, report: { slug: `s-${id}`, outcome, reward: { checklist: { a: outcome === "succeeded" ? 1 : 0 } } } })
 
-test("runs omitted: POST body has no count, outputs unchanged, runs-json has the one run", async (t) => {
+test("runs omitted: POST body sends count 1, outputs unchanged, runs-json has the one run", async (t) => {
   setEnv({})
   const { captured, restore } = installFetch([
     { match: "/prompts/p-1/run", body: { ...urls("r-1"), runs: [urls("r-1")] } },
@@ -110,7 +110,7 @@ test("runs omitted: POST body has no count, outputs unchanged, runs-json has the
 
   assert.deepEqual(core.calls.failed, [])
   const post = captured.find((c) => c.init && c.init.method === "POST")
-  assert.equal(post.init.body, JSON.stringify({ urlMap: { "acme.com": "https://preview.fly.dev" } }))
+  assert.equal(post.init.body, JSON.stringify({ urlMap: { "acme.com": "https://preview.fly.dev" }, count: 1 }))
   assert.equal(core.calls.outputs["run-id"], "r-1")
   assert.equal(core.calls.outputs["final-status"], "completed")
   assert.equal(core.calls.outputs.outcome, "succeeded")
@@ -120,20 +120,18 @@ test("runs omitted: POST body has no count, outputs unchanged, runs-json has the
   assert.equal(runsJson[0].status, "completed")
 })
 
-test("runs omitted against a server without `runs` in the response still works", async (t) => {
-  setEnv({ EVALS_RUNS: "1" })
+test("runs 1 when the response has no runs[] fails loudly", async (t) => {
+  setEnv({})
   const { restore } = installFetch([
     { match: "/prompts/p-1/run", body: urls("r-1") },
-    { match: "/runs/r-1", body: done("r-1", "succeeded") },
-    { match: "/runs?promptId=", body: [] },
   ])
   t.after(restore)
 
   const core = makeCore()
   await freshRun()({ core, github: makeGithub(), context: makeContext() })
 
-  assert.deepEqual(core.calls.failed, [])
-  assert.equal(JSON.parse(core.calls.outputs["runs-json"]).length, 1)
+  assert.equal(core.calls.failed.length, 1)
+  assert.match(core.calls.failed[0], /start response must list 1 runs/)
 })
 
 test("runs 3: sends count 3, waits for all 3, runs-json lists each run's result", async (t) => {
@@ -199,34 +197,34 @@ test("runs 3 against a server that queued one run fails loudly", async (t) => {
   assert.match(core.calls.failed[0], /start response must list 3 runs/)
 })
 
-test("runs 3: a 5xx on the start POST is not retried and says runs may have been queued", async (t) => {
-  setEnv({ EVALS_RUNS: "3" })
-  const { captured, restore } = installFetch([
-    { match: "/prompts/p-1/run", ok: false, status: 502, body: { error: "bad gateway" } },
-  ])
-  t.after(restore)
+test("a 5xx on the start POST is not retried and says the eval may have been queued", async (t) => {
+  for (const runs of ["1", "3"]) {
+    setEnv({ EVALS_RUNS: runs })
+    const { captured, restore } = installFetch([
+      { match: "/prompts/p-1/run", ok: false, status: 502, body: { error: "bad gateway" } },
+    ])
+    const core = makeCore()
+    await freshRun()({ core, github: makeGithub(), context: makeContext() })
+    restore()
 
-  const core = makeCore()
-  await freshRun()({ core, github: makeGithub(), context: makeContext() })
-
-  assert.equal(captured.filter((c) => c.init && c.init.method === "POST").length, 1, "must not retry a batch POST")
-  assert.equal(core.calls.failed.length, 1)
-  assert.match(core.calls.failed[0], /up to 3 runs may have been queued, check the dashboard/)
+    assert.equal(captured.filter((c) => c.init && c.init.method === "POST").length, 1, `runs=${runs}: must not retry the POST`)
+    assert.equal(core.calls.failed.length, 1)
+    assert.match(core.calls.failed[0], /the eval may have been queued; check the dashboard before re-running/)
+  }
 })
 
-test("runs 1: a 5xx on the start POST is still retried", async (t) => {
+test("a 4xx on the start POST fails with the plain message", async (t) => {
   setEnv({})
-  let posts = 0
   const { restore } = installFetch([
-    { match: "/prompts/p-1/run", ok: false, status: 503, body: () => { posts++; return { error: "unavailable" } } },
+    { match: "/prompts/p-1/run", ok: false, status: 400, body: { error: "Missing template vars" } },
   ])
   t.after(restore)
 
   const core = makeCore()
   await freshRun()({ core, github: makeGithub(), context: makeContext() })
 
-  assert.equal(posts, 3, "single-run POST keeps its 3 attempts")
   assert.equal(core.calls.failed.length, 1)
+  assert.match(core.calls.failed[0], /Missing template vars/)
   assert.doesNotMatch(core.calls.failed[0], /may have been queued/)
 })
 
