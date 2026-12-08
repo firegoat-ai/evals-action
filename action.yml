@@ -56,31 +56,43 @@ inputs:
 outputs:
   run-id:
     description: UUID of the eval run on 2027
+    value: ${{ steps.eval.outputs.run-id }}
   status-url:
     description: API endpoint that reflects the run's current state
+    value: ${{ steps.eval.outputs.status-url }}
   final-status:
     description: Terminal state observed before the action exited — completed | failed | superseded | running (the last on timeout)
+    value: ${{ steps.eval.outputs.final-status }}
   prompt-title:
     description: Human-readable title of the evaluated prompt
+    value: ${{ steps.eval.outputs.prompt-title }}
   report-slug:
     description: Report slug if the run produced a scorable report, empty string otherwise
+    value: ${{ steps.eval.outputs.report-slug }}
   report-url:
     description: Full URL to the dashboard report page, empty string if no report
+    value: ${{ steps.eval.outputs.report-url }}
   failure-reason:
     description: Server-provided failure reason if the run failed, empty string otherwise
+    value: ${{ steps.eval.outputs.failure-reason }}
   outcome:
     description: "report.outcome when the run produced a report ('succeeded', 'goal_not_met', 'no_creds', 'excluded', 'scoring_failed'), empty string otherwise. For completed runs, only 'succeeded' sets the commit status to success (superseded runs and the default timeout path also report success, independent of outcome)."
+    value: ${{ steps.eval.outputs.outcome }}
   report-json:
     description: Full report object as stringified JSON (slug, url, outcome, nullNotice, metrics, keyFinding, summary, ...). Empty string if no report. Forward-compatible — picks up any new fields the API adds without an action release.
+    value: ${{ steps.eval.outputs.report-json }}
   runs-json:
     description: 'JSON array with one entry per queued run, in order: { runId, statusUrl, runUrl, status, outcome, failureReason, report }. status is completed | failed | superseded | running (the last on timeout); outcome, failureReason and report are null when absent. report is the same object as report-json (report.reward.checklist holds the per-check pass/fail map).'
+    value: ${{ steps.eval.outputs.runs-json }}
   baseline-json:
     description: Baseline object as stringified JSON ({ runId, metrics }). Empty string if no baseline. Sourced from the most recent prior published, succeeded run for the same prompt.
+    value: ${{ steps.eval.outputs.baseline-json }}
 
 runs:
   using: composite
   steps:
     - name: Run 2027 eval
+      id: eval
       uses: actions/github-script@v9
       env:
         EVALS_API_KEY: ${{ inputs.api-key }}
